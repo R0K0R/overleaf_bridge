@@ -80,6 +80,9 @@ ring of the last 8 texts per path.
 - Files over 50 MiB, a file attached in Emacs, or both/neither of
   `text`/`b64` give `file_failed`.
 
+Live checks against a real Overleaf CE: `OLB_PROJECT=<scratch project id> python3 tests/live_ce.py`
+(needs `.test-credentials`; a second bridge process plays the other client).
+
 ## Layout
 
 - `src/core.rs`: the synchronous state machine (emacs-collab sync, per-doc

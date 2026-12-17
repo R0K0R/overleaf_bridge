@@ -573,6 +573,15 @@ impl Bridge {
         let mut m = json!({"t":"file_event","op":op,"path":path});
         match rw {
             Some(Rw::Wrote(s)) => m["sha1"] = json!(s),
+            // never claim a hold while Emacs's own change of the path is being processed
+            Some(Rw::Held)
+                if self
+                    .docs
+                    .values()
+                    .any(|d| d.path == path && !d.waiters.is_empty()) =>
+            {
+                return
+            }
             Some(Rw::Held) => m["held"] = json!(true),
             None => {}
         }
@@ -1839,6 +1848,11 @@ impl Bridge {
                     let rw = self.remote_write(&p, &bytes, false, true);
                     self.event_with("create", &p, rw);
                 } else {
+                    // a conflicting version waiting for its local copy to move away
+                    let missing = self.held_bin.contains_key(&p)
+                        && self
+                            .full(&p)
+                            .is_some_and(|f| std::fs::symlink_metadata(f).is_err());
                     let rw = self.remote_write(&p, &bytes, false, false);
                     if matches!(rw, Some(Rw::Held)) {
                         self.held_bin.insert(p.clone(), bytes);
@@ -1846,7 +1860,7 @@ impl Bridge {
                         self.held_bin.remove(&p);
                     }
                     if self.phase == Phase::Ready && !self.init_wait.contains(id) {
-                        self.event_with("change", &p, rw);
+                        self.event_with(if missing { "create" } else { "change" }, &p, rw);
                     }
                 }
             }
