@@ -36,7 +36,43 @@ path, `{"t":"file","op":"create"|"change","path":P,"text":S}` or `...,"b64":B`
 - `create` on an existing path is a `change`; `change` on a missing path is a
   `create`; `op` in the answer says which happened.
 - The bridge never rewrites the mirror file Emacs sent (a missing or empty one
-  is filled in). Remote changes of unattached files still reach the mirror.
+  is filled in), except to write a merge. Remote changes of unattached files
+  still reach the mirror, subject to no-clobber (below).
+### Safe working-tree sync (`base`, `sha1`)
+
+Emacs tracks, per unattached path, a *base*: the lowercase hex sha1 of the
+content it and the bridge last agreed on (what the bridge last wrote into the
+mirror, or last accepted from Emacs). The bridge keeps the same record and a
+ring of the last 8 texts per path.
+
+- `file {op:"change"|"create", path, text|b64, base?}`. Text with a `base`
+  found in the ring (or equal to the current text) is rebased: the bridge
+  diffs base->new and base->current, transforms with the service's edit first
+  (PROTOCOL.md section 4 tie rule), applies the result to the current text and
+  sends it. The merge is written into the mirror (forced; Emacs just sent its
+  content) when remote edits were folded in. Answer:
+  `file_event {op:"change", path, sha1:<hex of the merged text>, merged:true|false}`
+  (`merged` only appears when a `base` was sent). A `base` that is not in the
+  ring: `error {code:"conflict", path}`; nothing is written. No `base`: plain
+  overwrite by diff, as before.
+- Binary with a `base`: re-uploaded only if the service's current sha1 equals
+  it, otherwise `error {code:"conflict"}`, the mirror is untouched and the
+  service's version is kept in memory. When the mirror path is gone (Emacs
+  moved its copy aside), the bridge writes the service's version and sends
+  `file_event {op:"create", path, sha1}`.
+- `file {op:"delete", path, base}`: deleted if the service's content has that
+  sha1; otherwise `error {code:"conflict"}`, the service's version is written
+  back into the mirror and `file_event {op:"create", path, sha1}` follows.
+- No clobber: a remote change of an unattached path is written into the mirror
+  only if the mirror file still has the base sha1 (or equals the new content).
+  Otherwise it is not written and the bridge sends `file_event {op:"change",
+  path, held:true}`; Emacs then sends its change with the base, which merges. A
+  remote delete of a locally changed file is not applied: `file_event
+  {op:"delete", path, held:true}` (Emacs re-creates it). A symlink in the
+  mirror is never written through (`held:true`).
+- Every `create`/`change` `file_event` carries `sha1`, except `held` ones.
+  Attached docs are buffers: none of this applies to them.
+
 - Files over 50 MiB, a file attached in Emacs, or both/neither of
   `text`/`b64` give `file_failed`.
 
@@ -50,7 +86,7 @@ path, `{"t":"file","op":"create"|"change","path":P,"text":S}` or `...,"b64":B`
   history-ot; `params.fake_history`).
 - `src/ot.rs`: TextOperation (code points), UTF-16/ShareJS/history-ot conversions.
 - `examples/integration.rs`: end-to-end test against a real CE
-  (`OLB_INTEGRATION=1 cargo run --example integration`, optional `OLB_HISTORY=1`).
+  (`OLB_INTEGRATION=1 cargo run --example integration`, optional `OLB_HISTORY=1` with `OLB_SSH_HOST` set to the ssh host running the Overleaf containers).
   Needs `.test-credentials` (JSON `{server,email,password}`, git-ignored).
 
 ## Tests

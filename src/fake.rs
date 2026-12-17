@@ -282,6 +282,46 @@ impl FakeServer {
         Ok(())
     }
 
+    /// Another client deletes the entity `id`.
+    pub fn other_delete(&mut self, id: &str) {
+        let mut stack = vec![id.to_string()];
+        while let Some(i) = stack.pop() {
+            stack.extend(
+                self.ents
+                    .iter()
+                    .filter(|(_, e)| e.parent.as_deref() == Some(&i))
+                    .map(|(k, _)| k.clone()),
+            );
+            self.ents.remove(&i);
+            self.docs.remove(&i);
+            self.files.remove(&i);
+        }
+        self.ev(NetEvent::Tree(TreeEvent::Remove { id: id.into() }));
+    }
+    /// Another client uploads a binary file, replacing the file called `name`
+    /// in the root folder (if any).
+    pub fn other_replace_file(&mut self, name: &str, bytes: &[u8]) {
+        if let Some(old) = self.file_id_by_name(name) {
+            self.other_delete(&old);
+        }
+        let id = self.id();
+        let root = self.root.clone();
+        self.ents.insert(
+            id.clone(),
+            FEnt {
+                kind: 1,
+                name: name.into(),
+                parent: Some(root.clone()),
+            },
+        );
+        self.files.insert(id.clone(), bytes.to_vec());
+        self.ev(NetEvent::Tree(TreeEvent::NewFile {
+            parent: root,
+            id,
+            name: name.into(),
+        }));
+    }
+
     fn current_source(&self) -> String {
         format!("{SELF_ID}-{}", self.connections)
     }

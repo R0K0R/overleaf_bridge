@@ -160,12 +160,12 @@ fn change_text_sends_an_ot_diff() {
     let mut h = H::new();
     let id = h.s.doc_id_by_name("a.tex").unwrap();
     let v0 = h.s.doc_version(&id);
-    std::fs::write(h.dir.join("a.tex"), "EMACS").unwrap();
+    std::fs::write(h.dir.join("a.tex"), "one\nTWO\nthree\nfour\nFIVE!\n").unwrap();
     h.emacs(json!({"t":"file","op":"change","path":"a.tex","text":"one\nTWO\nthree\nfour\nFIVE!\n"}));
     assert_eq!(h.doc("a.tex"), "one\nTWO\nthree\nfour\nFIVE!\n");
     assert_eq!(h.s.doc_version(&id), v0 + 1, "one update");
     assert_eq!(h.file_events("change", "a.tex"), 1, "{:?}", h.out);
-    assert_eq!(h.read("a.tex"), b"EMACS", "mirror must not be rewritten");
+    assert_eq!(h.read("a.tex"), b"one\nTWO\nthree\nfour\nFIVE!\n", "mirror must not be rewritten");
     assert!(h.events("error").is_empty());
     // a concurrent remote edit in the untouched middle merges in and still
     // reaches the mirror

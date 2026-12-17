@@ -6,8 +6,9 @@
 //! composed buffer of later local edits (as the ShareJS client does).
 use crate::net::*;
 use crate::ot::{self, Op, C};
+use crate::sha1;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -70,7 +71,24 @@ struct Doc {
     dirty: bool,
     pending_text: Option<String>,
     /// `file change`/`create` events owed to Emacs once our edits are acknowledged.
-    waiters: Vec<&'static str>,
+    waiters: Vec<Waiter>,
+}
+
+/// A `file_event` owed to Emacs once our edits are acknowledged.
+struct Waiter {
+    op: &'static str,
+    sha1: Option<String>,
+    merged: Option<bool>,
+}
+
+/// How many recent synced texts are kept per path, to merge a stale base.
+const RING: usize = 8;
+
+/// Result of writing a remote change into the mirror.
+enum Rw {
+    Wrote(String),
+    /// Not written: the local file changed since the base (or is a symlink).
+    Held,
 }
 
 enum Job {
@@ -101,6 +119,8 @@ enum Job {
         bytes: Vec<u8>,
         old: Option<String>,
         ev: &'static str,
+        sha: String,
+        text: Option<String>,
     },
 }
 
@@ -213,6 +233,16 @@ pub struct Bridge {
     sanitize_astral: bool,
     /// The open credentials are a session cookie: need_auth asks for one.
     cookie_auth: bool,
+    /// Per path: sha1 of the content Emacs and the bridge last agreed on.
+    base: HashMap<String, String>,
+    /// Per path: recent synced texts (sha1, text), newest last.
+    ring: HashMap<String, VecDeque<(String, String)>>,
+    /// Per binary path: sha1 of the file as the service has it.
+    svc: HashMap<String, String>,
+    /// Remote content not written into the mirror (held or conflicting).
+    held_bin: HashMap<String, Vec<u8>>,
+    /// Paths whose remote file is fetched to be restored into the mirror.
+    restore: HashSet<String>,
 }
 
 fn log(m: &str) {
@@ -295,6 +325,11 @@ impl Bridge {
             binary_fail: vec![],
             sanitize_astral: !test,
             cookie_auth: false,
+            base: HashMap::new(),
+            ring: HashMap::new(),
+            svc: HashMap::new(),
+            held_bin: HashMap::new(),
+            restore: HashSet::new(),
         }
     }
 
@@ -424,17 +459,130 @@ impl Bridge {
     }
 
     // ---- mirror -----------------------------------------------------------
-    fn write_mirror_doc(&mut self, id: &str) {
-        let Some(d) = self.docs.get_mut(id) else {
-            return;
-        };
-        d.dirty = false;
-        let (path, text) = (d.path.clone(), c2s(&d.text));
-        if let Some(full) = self.full(&path) {
-            if let Err(e) = write_atomic(&full, text.as_bytes()) {
-                self.error("write_failed", &e.to_string(), Some(&path), false);
+    fn note_text(&mut self, path: &str, text: &str) -> String {
+        let sha = sha1::hex(text.as_bytes());
+        self.base.insert(path.to_string(), sha.clone());
+        let r = self.ring.entry(path.to_string()).or_default();
+        r.retain(|(h, _)| *h != sha);
+        r.push_back((sha.clone(), text.to_string()));
+        while r.len() > RING {
+            r.pop_front();
+        }
+        sha
+    }
+    fn note_bytes(&mut self, path: &str, bytes: &[u8]) -> String {
+        let sha = sha1::hex(bytes);
+        self.base.insert(path.to_string(), sha.clone());
+        self.ring.remove(path);
+        sha
+    }
+    fn forget(&mut self, path: &str) {
+        self.base.remove(path);
+        self.ring.remove(path);
+        self.svc.remove(path);
+        self.held_bin.remove(path);
+        self.restore.remove(path);
+    }
+    /// Move the per-path records of `old` (and of paths below it) to `new`.
+    fn rekey(&mut self, old: &str, new: &str) {
+        fn mv<V>(m: &mut HashMap<String, V>, old: &str, new: &str) {
+            let pre = format!("{old}/");
+            let keys: Vec<String> = m
+                .keys()
+                .filter(|k| *k == old || k.starts_with(&pre))
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some(v) = m.remove(&k) {
+                    m.insert(format!("{new}{}", &k[old.len()..]), v);
+                }
             }
         }
+        mv(&mut self.base, old, new);
+        mv(&mut self.ring, old, new);
+        mv(&mut self.svc, old, new);
+        mv(&mut self.held_bin, old, new);
+    }
+    /// The bridge's text for a base sha1: the doc's current text or a recent one.
+    fn text_for_base(&self, path: &str, cur: &[char], sha: &str) -> Option<Vec<char>> {
+        let curs: String = cur.iter().collect();
+        if sha1::hex(curs.as_bytes()) == sha {
+            return Some(cur.to_vec());
+        }
+        self.ring
+            .get(path)?
+            .iter()
+            .find(|(h, _)| h == sha)
+            .map(|(_, t)| s2c(t))
+    }
+    fn conflict(&mut self, path: &str, msg: &str) {
+        self.error("conflict", msg, Some(path), false);
+    }
+    /// Is the mirror file of `path` changed since the base (or a symlink)?
+    fn local_differs(&self, path: &str) -> bool {
+        let Some(f) = self.full(path) else {
+            return false;
+        };
+        let Ok(md) = std::fs::symlink_metadata(&f) else {
+            return false;
+        };
+        if md.file_type().is_symlink() {
+            return true;
+        }
+        match (self.base.get(path), std::fs::read(&f)) {
+            (Some(b), Ok(data)) => sha1::hex(&data) != *b,
+            _ => false,
+        }
+    }
+    /// Write remote content into the mirror unless that would clobber a local
+    /// edit not yet sent (`force` skips the check; Emacs just sent its content).
+    fn remote_write(&mut self, path: &str, bytes: &[u8], text: bool, force: bool) -> Option<Rw> {
+        let full = self.full(path)?;
+        let sha = sha1::hex(bytes);
+        if !force {
+            if let Ok(md) = std::fs::symlink_metadata(&full) {
+                if md.file_type().is_symlink() {
+                    return Some(Rw::Held);
+                }
+                if let Ok(cur) = std::fs::read(&full) {
+                    let cs = sha1::hex(&cur);
+                    let differs = match self.base.get(path) {
+                        Some(b) => cs != *b,
+                        None => self.phase == Phase::Ready && !cur.is_empty(),
+                    };
+                    if cs == sha {
+                        // nothing to clobber; the mirror already has it
+                    } else if differs {
+                        return Some(Rw::Held);
+                    }
+                }
+            }
+        }
+        if let Err(e) = write_atomic(&full, bytes) {
+            self.error("write_failed", &e.to_string(), Some(path), false);
+            return None;
+        }
+        if text {
+            self.note_text(path, &String::from_utf8_lossy(bytes));
+        } else {
+            self.note_bytes(path, bytes);
+        }
+        Some(Rw::Wrote(sha))
+    }
+    fn event_with(&mut self, op: &str, path: &str, rw: Option<Rw>) {
+        let mut m = json!({"t":"file_event","op":op,"path":path});
+        match rw {
+            Some(Rw::Wrote(s)) => m["sha1"] = json!(s),
+            Some(Rw::Held) => m["held"] = json!(true),
+            None => {}
+        }
+        self.emit(m);
+    }
+    fn write_mirror_doc(&mut self, id: &str, force: bool) -> Option<Rw> {
+        let d = self.docs.get_mut(id)?;
+        d.dirty = false;
+        let (path, text) = (d.path.clone(), c2s(&d.text));
+        self.remote_write(&path, text.as_bytes(), true, force)
     }
     fn flush_dirty(&mut self) {
         let ids: Vec<String> = self
@@ -444,9 +592,23 @@ impl Bridge {
             .map(|d| d.id.clone())
             .collect();
         for id in ids {
-            self.write_mirror_doc(&id);
+            let rw = self.write_mirror_doc(&id, false);
             if let Some(p) = self.docs.get(&id).map(|d| d.path.clone()) {
-                self.emit(json!({"t":"file_event","op":"change","path":p}));
+                self.event_with("change", &p, rw);
+            }
+        }
+        // a conflicting or held binary whose local copy was moved away
+        let gone: Vec<String> = self
+            .held_bin
+            .keys()
+            .filter(|p| self.full(p).is_some_and(|f| std::fs::symlink_metadata(f).is_err()))
+            .cloned()
+            .collect();
+        for p in gone {
+            if let Some(bytes) = self.held_bin.remove(&p) {
+                let text = self.docs.values().any(|d| d.path == p);
+                let rw = self.remote_write(&p, &bytes, text, true);
+                self.event_with("create", &p, rw);
             }
         }
     }
@@ -617,7 +779,7 @@ impl Bridge {
         d.seen = 0;
         d.pending.clear();
         d.ack_due = None;
-        self.write_mirror_doc(&id);
+        self.write_mirror_doc(&id, true);
     }
 
     fn desync(&mut self, path: &str, id: Option<&str>, why: &str) {
@@ -1150,6 +1312,7 @@ impl Bridge {
         if !known {
             // initial join (or a new doc)
             let Some(path) = self.path_of(id) else { return };
+            let mut rw: Option<Rw> = None;
             match result {
                 Ok(s) => {
                     let text = s2c(&s.text);
@@ -1189,7 +1352,7 @@ impl Bridge {
                         // Emacs already has this content: leave the mirror alone
                         self.docs.get_mut(id).unwrap().dirty = false;
                     } else {
-                        self.write_mirror_doc(id);
+                        rw = self.write_mirror_doc(id, false);
                     }
                     if let Some(t) = self.docs.get_mut(id).unwrap().pending_text.take() {
                         self.local_insert(id, &t);
@@ -1205,7 +1368,8 @@ impl Bridge {
             if self.init_wait.remove(id) {
                 self.maybe_ready();
             } else if self.phase == Phase::Ready && !self.own_creates.remove(&path) {
-                self.emit(json!({"t":"file_event","op":"change","path":path}));
+                let rw = rw.or_else(|| self.base.get(&path).cloned().map(Rw::Wrote));
+                self.event_with("change", &path, rw);
             }
             return;
         }
@@ -1291,8 +1455,8 @@ impl Bridge {
             let t = c2s(&d.text);
             self.emit(json!({"t":"doc","path":path,"text":t,"seen":0}));
         } else {
-            self.write_mirror_doc(id);
-            self.emit(json!({"t":"file_event","op":"change","path":path}));
+            let rw = self.write_mirror_doc(id, false);
+            self.event_with("change", &path, rw);
         }
     }
 
@@ -1406,8 +1570,9 @@ impl Bridge {
             Kind::Folder => self.mirror_mkdir(&path),
             Kind::Doc => {
                 if let Some(f) = self.full(&path) {
-                    if !f.exists() {
+                    if std::fs::symlink_metadata(&f).is_err() {
                         let _ = write_atomic(&f, b"");
+                        self.note_text(&path, "");
                     }
                 }
                 self.cmd(NetCmd::JoinDoc {
@@ -1419,7 +1584,12 @@ impl Bridge {
                 file_id: id.to_string(),
             }),
         }
-        self.emit(json!({"t":"file_event","op":"create","path":path}));
+        let sha = self.base.get(&path).cloned();
+        let mut m = json!({"t":"file_event","op":"create","path":path});
+        if let Some(h) = sha {
+            m["sha1"] = json!(h);
+        }
+        self.emit(m);
         true
     }
 
@@ -1446,29 +1616,53 @@ impl Bridge {
         }
     }
 
-    fn remove_entity(&mut self, id: &str) {
+    /// The service removed `id` (or, with `force`, we did): remove it from
+    /// the mirror unless a local edit not yet sent would be lost.
+    fn remove_entity(&mut self, id: &str, force: bool) {
         let Some(path) = self.path_of(id) else { return };
-        let kind = self.ents[id].kind;
-        // remove descendants
-        let kids: Vec<String> = self
-            .ents
-            .iter()
-            .filter(|(_, e)| e.parent.as_deref() == Some(id))
-            .map(|(i, _)| i.clone())
-            .collect();
-        for k in kids {
-            self.remove_entity_silent(&k);
+        // (path, is_folder) of the entity and everything below it, parents first
+        let mut items: Vec<(String, bool)> = vec![];
+        let mut stack = vec![id.to_string()];
+        while let Some(i) = stack.pop() {
+            if let Some(p) = self.path_of(&i) {
+                items.push((p, self.ents[&i].kind == Kind::Folder));
+            }
+            stack.extend(
+                self.ents
+                    .iter()
+                    .filter(|(_, e)| e.parent.as_deref() == Some(i.as_str()))
+                    .map(|(k, _)| k.clone()),
+            );
         }
-        self.ents.remove(id);
-        self.docs.remove(id);
-        if let Some(f) = self.full(&path) {
-            let _ = if kind == Kind::Folder {
-                std::fs::remove_dir_all(&f)
-            } else {
-                std::fs::remove_file(&f)
-            };
+        let mut held = vec![];
+        for (p, folder) in items.iter().filter(|(_, f)| !*f) {
+            let _ = folder;
+            if !force && self.local_differs(p) {
+                held.push(p.clone());
+                self.forget(p);
+                continue;
+            }
+            if let Some(f) = self.full(p) {
+                let _ = std::fs::remove_file(f);
+            }
+            self.forget(p);
         }
-        self.emit(json!({"t":"file_event","op":"delete","path":path}));
+        for (p, _) in items.iter().rev().filter(|(_, f)| *f) {
+            if let Some(f) = self.full(p) {
+                let _ = std::fs::remove_dir(f);
+            }
+            self.forget(p);
+        }
+        self.remove_entity_silent(id);
+        let root_held = held.iter().any(|h| *h == path);
+        let mut m = json!({"t":"file_event","op":"delete","path":path});
+        if root_held {
+            m["held"] = json!(true);
+        }
+        self.emit(m);
+        for h in held.into_iter().filter(|h| *h != path) {
+            self.emit(json!({"t":"file_event","op":"delete","path":h,"held":true}));
+        }
     }
     fn remove_entity_silent(&mut self, id: &str) {
         let kids: Vec<String> = self
@@ -1509,6 +1703,7 @@ impl Bridge {
         if old == new {
             return None;
         }
+        self.rekey(&old, &new);
         if let (Some(a), Some(b)) = (self.full(&old), self.full(&new)) {
             if let Some(d) = b.parent() {
                 let _ = std::fs::create_dir_all(d);
@@ -1539,6 +1734,23 @@ impl Bridge {
                 self.add_entity_quiet(kind, parent, id, name);
                 return;
             }
+            // the doc our own create is waiting for: its REST answer adds it
+            TreeEvent::NewDoc { parent, name, .. }
+                if self.jobs.values().any(|j| match j {
+                    Job::CreateDoc { path, .. } => {
+                        let pp = self.path_of(parent).unwrap_or_default();
+                        let full = if pp.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{pp}/{name}")
+                        };
+                        *path == full
+                    }
+                    _ => false,
+                }) =>
+            {
+                return;
+            }
             TreeEvent::Remove { id }
                 if self
                     .uploading
@@ -1562,7 +1774,7 @@ impl Bridge {
             }
             TreeEvent::Rename { id, name } => self.relocate(&id, None, Some(&name)),
             TreeEvent::Move { id, folder } => self.relocate(&id, Some(&folder), None),
-            TreeEvent::Remove { id } => self.remove_entity(&id),
+            TreeEvent::Remove { id } => self.remove_entity(&id, false),
         }
     }
 
@@ -1578,7 +1790,7 @@ impl Bridge {
             .collect();
         for g in gone {
             if self.ents.contains_key(&g) {
-                self.remove_entity(&g);
+                self.remove_entity(&g, false);
             }
         }
         // parents before children
@@ -1620,9 +1832,20 @@ impl Bridge {
         let path = self.path_of(id);
         match (path, result) {
             (Some(p), Ok(bytes)) => {
-                if let Some(f) = self.full(&p) {
-                    if let Err(e) = write_atomic(&f, &bytes) {
-                        self.error("write_failed", &e.to_string(), Some(&p), false);
+                self.svc.insert(p.clone(), sha1::hex(&bytes));
+                if self.restore.remove(&p) {
+                    // a conflict: the service's version goes back to the mirror
+                    let rw = self.remote_write(&p, &bytes, false, true);
+                    self.event_with("create", &p, rw);
+                } else {
+                    let rw = self.remote_write(&p, &bytes, false, false);
+                    if matches!(rw, Some(Rw::Held)) {
+                        self.held_bin.insert(p.clone(), bytes);
+                    } else {
+                        self.held_bin.remove(&p);
+                    }
+                    if self.phase == Phase::Ready && !self.init_wait.contains(id) {
+                        self.event_with("change", &p, rw);
                     }
                 }
             }
@@ -1687,7 +1910,8 @@ impl Bridge {
                         return;
                     }
                 };
-                self.file_put(&path, content);
+                let base = m.get("base").and_then(|x| x.as_str()).map(String::from);
+                self.file_put(&path, content, base);
             }
             "rename" => {
                 let Some(to) = m
@@ -1722,14 +1946,37 @@ impl Bridge {
                     return;
                 };
                 let kind = self.ents[&id].kind;
+                if let Some(b) = m.get("base").and_then(|x| x.as_str()) {
+                    let cur = match kind {
+                        Kind::Doc => self.docs.get(&id).map(|d| sha1::hex(c2s(&d.text).as_bytes())),
+                        Kind::File => self.svc.get(&path).cloned(),
+                        Kind::Folder => None,
+                    };
+                    if cur.is_some_and(|c| c != b) {
+                        self.conflict(&path, "changed on the service since your base; kept");
+                        match kind {
+                            Kind::Doc => {
+                                let t = c2s(&self.docs[&id].text);
+                                let rw = self.remote_write(&path, t.as_bytes(), true, true);
+                                self.event_with("create", &path, rw);
+                            }
+                            _ => {
+                                self.restore.insert(path.clone());
+                                self.cmd(NetCmd::FetchFile { file_id: id });
+                            }
+                        }
+                        return;
+                    }
+                }
                 self.run_job(Job::Delete { id, kind, path });
             }
             other => log(&format!("unknown file op {other}")),
         }
     }
 
-    /// `file create`/`change` from Emacs: the new content of `path`.
-    fn file_put(&mut self, path: &str, content: Content) {
+    /// `file create`/`change` from Emacs: the new content of `path`, with the
+    /// sha1 of the content Emacs believes the bridge has (`base`).
+    fn file_put(&mut self, path: &str, content: Content, base: Option<String>) {
         if content.len() > MAX_UPLOAD {
             self.error("file_failed", "file too large (> 50 MiB)", Some(path), false);
             return;
@@ -1740,10 +1987,22 @@ impl Bridge {
                     self.error("file_failed", "a folder is in the way", Some(path), false)
                 }
                 Kind::Doc => match content.text() {
-                    Some(t) => self.change_doc(&id, path, &t),
-                    None => self.start_upload(path, content.into_bytes(), Some(id), "change"),
+                    Some(t) => self.change_doc(&id, path, &t, base),
+                    None => {
+                        let cur = self.docs.get(&id).map(|d| c2s(&d.text));
+                        if self.binary_conflict(path, &base, cur.as_deref().map(|t| sha1::hex(t.as_bytes())), None, cur.map(String::into_bytes)) {
+                            return;
+                        }
+                        self.start_upload(path, content.into_bytes(), Some(id), "change")
+                    }
                 },
-                Kind::File => self.start_upload(path, content.into_bytes(), Some(id), "change"),
+                Kind::File => {
+                    let svc = self.svc.get(path).cloned();
+                    if self.binary_conflict(path, &base, svc, Some(&id), None) {
+                        return;
+                    }
+                    self.start_upload(path, content.into_bytes(), Some(id), "change")
+                }
             },
             None => match content {
                 Content::Text(t) if t.len() <= MAX_DOC_TEXT => {
@@ -1754,11 +2013,43 @@ impl Bridge {
         }
     }
 
+    /// The service's version of a binary path differs from `base`: report a
+    /// conflict, leave the mirror alone, and keep the service's version to put
+    /// back once Emacs has moved its own copy away. True on conflict.
+    fn binary_conflict(
+        &mut self,
+        path: &str,
+        base: &Option<String>,
+        cur: Option<String>,
+        file_id: Option<&str>,
+        cur_bytes: Option<Vec<u8>>,
+    ) -> bool {
+        let (Some(b), Some(c)) = (base, cur) else {
+            return false;
+        };
+        if *b == c {
+            return false;
+        }
+        self.conflict(path, "changed on the service since your base");
+        match (file_id, cur_bytes) {
+            (Some(id), _) => {
+                self.cmd(NetCmd::FetchFile {
+                    file_id: id.to_string(),
+                });
+            }
+            (None, Some(bytes)) => {
+                self.held_bin.insert(path.to_string(), bytes);
+            }
+            _ => {}
+        }
+        true
+    }
+
     /// Send the difference between the doc's current text and `text` to
     /// Overleaf as ordinary OT; the file_event follows once it is acknowledged.
-    fn change_doc(&mut self, id: &str, path: &str, text: &str) {
-        let now = self.now;
-        let Some(d) = self.docs.get_mut(id) else {
+    /// With a `base`, Emacs's change is rebased onto the service's current text.
+    fn change_doc(&mut self, id: &str, path: &str, text: &str, base: Option<String>) {
+        let Some(d) = self.docs.get(id) else {
             self.error("file_failed", "document not loaded yet", Some(path), false);
             return;
         };
@@ -1771,19 +2062,69 @@ impl Bridge {
             );
             return;
         }
+        let cur = d.text.clone();
         let new = s2c(text);
-        let op = ot::diff(&d.text, &new);
+        let (op, merged) = match &base {
+            None => (ot::diff(&cur, &new), false),
+            Some(b) => match self.text_for_base(path, &cur, b) {
+                None => {
+                    self.conflict(path, "unknown base; the service's version is kept");
+                    self.held_bin.insert(path.to_string(), c2s(&cur).into_bytes());
+                    return;
+                }
+                Some(bt) if bt == cur => (ot::diff(&cur, &new), false),
+                Some(bt) => {
+                    let remote = ot::diff(&bt, &cur);
+                    let local = ot::diff(&bt, &new);
+                    match ot::transform(&remote, &local) {
+                        Ok((_, l2)) => (l2, true),
+                        Err(e) => {
+                            self.error("file_failed", &e, Some(path), false);
+                            return;
+                        }
+                    }
+                }
+            },
+        };
+        let merged_text = match ot::apply(&cur, &op) {
+            Ok(t) => t,
+            Err(e) => {
+                self.error("file_failed", &e, Some(path), false);
+                return;
+            }
+        };
+        let merged_s = c2s(&merged_text);
+        let sha = if merged && merged_s != text {
+            // remote edits were folded in: the mirror gets the merge
+            let rw = self.remote_write(path, merged_s.as_bytes(), true, true);
+            match rw {
+                Some(Rw::Wrote(h)) => h,
+                _ => sha1::hex(merged_s.as_bytes()),
+            }
+        } else {
+            self.note_text(path, &merged_s)
+        };
+        self.held_bin.remove(path);
+        let merged_flag = if base.is_some() { Some(merged) } else { None };
         if ot::is_noop(&op) {
-            self.emit(json!({"t":"file_event","op":"change","path":path}));
+            let mut m = json!({"t":"file_event","op":"change","path":path,"sha1":sha});
+            if let Some(b) = merged_flag {
+                m["merged"] = json!(b);
+            }
+            self.emit(m);
             return;
         }
-        d.text = new;
+        let d = self.docs.get_mut(id).unwrap();
+        d.text = merged_text;
         d.buffer = Some(match d.buffer.take() {
             Some(b) => ot::compose(&b, &op).unwrap_or(b),
             None => op,
         });
-        d.waiters.push("change");
-        let _ = now;
+        d.waiters.push(Waiter {
+            op: "change",
+            sha1: Some(sha),
+            merged: merged_flag,
+        });
         self.flush_doc(id);
     }
 
@@ -1797,8 +2138,15 @@ impl Bridge {
         }
         let path = d.path.clone();
         let ws = std::mem::take(&mut d.waiters);
-        for op in ws {
-            self.emit(json!({"t":"file_event","op":op,"path":path}));
+        for w in ws {
+            let mut m = json!({"t":"file_event","op":w.op,"path":path});
+            if let Some(h) = w.sha1 {
+                m["sha1"] = json!(h);
+            }
+            if let Some(b) = w.merged {
+                m["merged"] = json!(b);
+            }
+            self.emit(m);
         }
     }
     fn fail_waiters(&mut self, id: &str, why: &str) {
@@ -1813,6 +2161,11 @@ impl Bridge {
     }
 
     fn start_upload(&mut self, path: &str, bytes: Vec<u8>, old: Option<String>, ev: &'static str) {
+        let sha = sha1::hex(&bytes);
+        let text = std::str::from_utf8(&bytes)
+            .ok()
+            .filter(|t| !t.contains('\0'))
+            .map(String::from);
         self.start_at(
             path,
             Job::Upload {
@@ -1820,6 +2173,8 @@ impl Bridge {
                 bytes,
                 old,
                 ev,
+                sha,
+                text,
             },
         );
     }
@@ -2042,6 +2397,7 @@ impl Bridge {
                     return;
                 }
                 let name = path.rsplit('/').next().unwrap().to_string();
+                self.note_text(&path, text.as_deref().unwrap_or(""));
                 if let Some(t) = text {
                     if self.docs.contains_key(&rid) {
                         self.own_creates.remove(&path);
@@ -2057,7 +2413,14 @@ impl Bridge {
                 }
                 self.add_entity(Kind::Doc, &parent.unwrap(), &rid, &name);
             }
-            Job::Upload { path, old, ev, .. } => {
+            Job::Upload {
+                path,
+                old,
+                ev,
+                sha,
+                text,
+                ..
+            } => {
                 let parent = if parent_of(&path).is_empty() {
                     Some(self.root_id.clone())
                 } else {
@@ -2086,7 +2449,22 @@ impl Bridge {
                 if !self.ents.contains_key(&rid) {
                     self.add_entity_quiet(kind, &parent.unwrap(), &rid, &name);
                 }
-                self.emit(json!({"t":"file_event","op":ev,"path":path}));
+                self.held_bin.remove(&path);
+                match (kind, text) {
+                    (Kind::Doc, Some(t)) => {
+                        self.note_text(&path, &t);
+                    }
+                    _ => {
+                        self.base.insert(path.clone(), sha.clone());
+                        self.ring.remove(&path);
+                    }
+                }
+                if kind == Kind::File {
+                    self.svc.insert(path.clone(), sha.clone());
+                } else {
+                    self.svc.remove(&path);
+                }
+                self.emit(json!({"t":"file_event","op":ev,"path":path,"sha1":sha}));
             }
             Job::Mkdir {
                 mut rest,
@@ -2123,7 +2501,7 @@ impl Bridge {
             }
             Job::Delete { id, .. } => {
                 if self.ents.contains_key(&id) {
-                    self.remove_entity(&id);
+                    self.remove_entity(&id, true);
                 }
             }
             Job::Rename {

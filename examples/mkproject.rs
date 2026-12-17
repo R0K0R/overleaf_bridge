@@ -26,7 +26,7 @@ async fn main() {
         let cmd = format!("docker exec mongo mongosh --quiet sharelatex --eval \"db.projects.updateOne({{_id: ObjectId('{pid}')}}, {{\\$max: {{'overleaf.history.otMigrationStage': 1}}}})\"");
         let out = std::process::Command::new("ssh")
             .args([
-                "yulee",
+                &std::env::var("OLB_SSH_HOST").expect("OLB_SSH_HOST: the ssh host that runs the Overleaf containers"),
                 &format!("bash -c '{}'", cmd.replace('\'', "'\\''")),
             ])
             .output()
