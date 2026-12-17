@@ -93,6 +93,11 @@ impl H {
         self.b.tick(Instant::now() + Duration::from_secs(1));
         self.settle();
     }
+    /// Past the window in which a remote removal waits for a re-add.
+    fn tick_late(&mut self) {
+        self.b.tick(Instant::now() + Duration::from_secs(5));
+        self.settle();
+    }
     fn events(&self, t: &str) -> Vec<Value> {
         self.out.iter().filter(|m| m["t"] == t).cloned().collect()
     }
@@ -260,6 +265,8 @@ fn remote_delete_while_local_changed_is_held() {
     let id = h.s.doc_id_by_name("a.tex").unwrap();
     h.s.other_delete(&id);
     h.settle();
+    assert!(h.fe("delete", "a.tex").is_empty(), "held back while a replace is possible");
+    h.tick_late();
     assert_eq!(h.read("a.tex"), b"local work\n", "kept");
     let ev = h.fe("delete", "a.tex");
     assert_eq!(ev.len(), 1);
@@ -269,6 +276,7 @@ fn remote_delete_while_local_changed_is_held() {
     let id = h.s.file_id_by_name("old.png").unwrap();
     h.s.other_delete(&id);
     h.settle();
+    h.tick_late();
     assert!(!h.dir.join("old.png").exists());
     let ev = h.fe("delete", "old.png");
     assert_eq!(ev.len(), 1);
@@ -366,4 +374,71 @@ fn restore_rewrites_a_locally_deleted_file() {
     assert_eq!(h.read("old.png"), PNG);
     assert_eq!(h.fe("create", "a.tex")[0]["sha1"], sha(A.as_bytes()));
     assert_eq!(h.fe("create", "old.png")[0]["sha1"], sha(PNG));
+}
+
+#[test]
+fn replace_of_a_binary_with_local_change_is_held_not_deleted() {
+    let mut h = H::new();
+    let theirs = b"\x89PNG-theirs\0".to_vec();
+    let mine = b"\x89PNG-mine\0".to_vec();
+    h.write("old.png", &mine);
+    h.s.other_replace_file("old.png", &theirs);
+    h.settle();
+    h.tick_late();
+    assert!(h.fe("delete", "old.png").is_empty(), "a replace is no delete: {:?}", h.out);
+    assert_eq!(h.read("old.png"), mine, "local bytes kept");
+    let ev = h.fe("change", "old.png");
+    assert!(ev.iter().any(|e| e["held"] == true), "{:?}", h.out);
+    h.out.clear();
+    h.emacs(json!({"t":"file","op":"change","path":"old.png","b64":b64(&mine),"base":sha(PNG)}));
+    let errs = h.events("error");
+    assert_eq!(errs.len(), 1, "{:?}", h.out);
+    assert_eq!(errs[0]["code"], "conflict");
+    assert_eq!(h.s.file_bytes(&h.s.file_id_by_name("old.png").unwrap()).unwrap(), theirs);
+}
+
+#[test]
+fn replace_of_an_unchanged_binary_writes_it_and_reports_change() {
+    let mut h = H::new();
+    let theirs = b"\x89PNG-theirs\0".to_vec();
+    h.s.other_replace_file("old.png", &theirs);
+    h.settle();
+    h.tick_late();
+    assert!(h.fe("delete", "old.png").is_empty(), "{:?}", h.out);
+    assert!(h.fe("create", "old.png").is_empty(), "{:?}", h.out);
+    assert_eq!(h.read("old.png"), theirs);
+    let ev = h.fe("change", "old.png");
+    assert_eq!(ev.len(), 1, "{:?}", h.out);
+    assert_eq!(ev[0]["sha1"], sha(&theirs));
+}
+
+#[test]
+fn emacs_change_during_a_held_removal_waits_for_the_replace() {
+    let mut h = H::new();
+    let theirs = b"\x89PNG-theirs\0".to_vec();
+    let mine = b"\x89PNG-mine\0".to_vec();
+    h.write("old.png", &mine);
+    let id = h.s.file_id_by_name("old.png").unwrap();
+    h.s.other_delete(&id);
+    h.settle();
+    // Emacs's own change arrives while the removal is held: it must not
+    // upload over what the service is about to have
+    h.emacs(json!({"t":"file","op":"change","path":"old.png","b64":b64(&mine),"base":sha(PNG)}));
+    assert!(h.s.uploads.is_empty(), "no upload yet");
+    h.s.other_replace_file("old.png", &theirs);
+    h.settle();
+    assert!(h.s.uploads.is_empty(), "never uploaded: {:?}", h.s.uploads.len());
+    assert_eq!(h.events("error").iter().filter(|e| e["code"] == "conflict").count(), 1, "{:?}", h.out);
+    assert_eq!(h.s.file_bytes(&h.s.file_id_by_name("old.png").unwrap()).unwrap(), theirs);
+}
+
+#[test]
+fn a_real_delete_still_arrives_after_the_window() {
+    let mut h = H::new();
+    let id = h.s.file_id_by_name("old.png").unwrap();
+    h.s.other_delete(&id);
+    h.settle();
+    assert!(h.fe("delete", "old.png").is_empty());
+    h.tick_late();
+    assert_eq!(h.fe("delete", "old.png").len(), 1);
 }

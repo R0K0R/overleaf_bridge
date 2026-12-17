@@ -84,6 +84,9 @@ struct Waiter {
 /// How many recent synced texts are kept per path, to merge a stale base.
 const RING: usize = 8;
 
+/// How long a remote removal of a file waits for a re-add of the same path.
+const REPLACE_WINDOW: Duration = Duration::from_millis(1500);
+
 /// Result of writing a remote change into the mirror.
 enum Rw {
     Wrote(String),
@@ -227,6 +230,15 @@ pub struct Bridge {
     uploading: HashMap<u64, (String, String, Option<String>)>,
     /// Docs added by our own upload: their join must not touch the mirror.
     quiet_join: HashSet<String>,
+    /// Attach requests that arrived while the doc's join was still pending.
+    pending_attach: HashSet<String>,
+    /// Remote removals of a file, held briefly in case the service adds the
+    /// same path right after (a replace): (id, path, deadline).
+    pending_del: Vec<(String, String, Instant)>,
+    /// `file` messages from Emacs for a path whose removal is held.
+    deferred_files: Vec<Value>,
+    /// Paths a remote replace is re-adding: no `create` event for them.
+    replacing: HashSet<String>,
     /// Paths whose text we are typing into a doc we just created.
     own_creates: HashSet<String>,
     binary_fail: Vec<String>,
@@ -321,6 +333,10 @@ impl Bridge {
             pending_texts: HashMap::new(),
             uploading: HashMap::new(),
             quiet_join: HashSet::new(),
+            pending_attach: HashSet::new(),
+            pending_del: vec![],
+            deferred_files: vec![],
+            replacing: HashSet::new(),
             own_creates: HashSet::new(),
             binary_fail: vec![],
             sanitize_astral: !test,
@@ -640,7 +656,7 @@ impl Bridge {
         }
         match t {
             "hello" => self.emit(
-                json!({"t":"hello","bridge":"overleaf_bridge","version":0,"capabilities":CAPS}),
+                json!({"t":"hello","bridge":"overleaf_bridge","service":"Overleaf","version":0,"capabilities":CAPS}),
             ),
             "open" => self.on_open(&m),
             "attach" => self.on_attach(&m),
@@ -758,6 +774,15 @@ impl Bridge {
             return;
         }
         let Some(id) = self.doc_by_path(&path) else {
+            // A doc just created (by us or the service): its join is still
+            // in flight, so the attach waits for it.
+            if self
+                .ent_by_path(&path)
+                .is_some_and(|i| self.ents.get(&i).is_some_and(|e| e.kind == Kind::Doc))
+            {
+                self.pending_attach.insert(path);
+                return;
+            }
             self.error(
                 "attach_failed",
                 "not a text document of this project",
@@ -1318,6 +1343,30 @@ impl Bridge {
     }
 
     fn on_doc_joined(&mut self, id: &str, result: Result<DocSnapshot, String>) {
+        let was_known = self.docs.contains_key(id);
+        let path = self.path_of(id);
+        self.on_doc_joined_inner(id, result);
+        if let Some(p) = &path {
+            self.run_deferred(p);
+        }
+        if was_known {
+            return;
+        }
+        if let Some(p) = path.filter(|p| self.pending_attach.remove(p)) {
+            if self.docs.contains_key(id) {
+                self.on_attach(&json!({"t":"attach","path":p}));
+            } else {
+                self.error(
+                    "attach_failed",
+                    "not a text document of this project",
+                    Some(&p),
+                    false,
+                );
+            }
+        }
+    }
+
+    fn on_doc_joined_inner(&mut self, id: &str, result: Result<DocSnapshot, String>) {
         let known = self.docs.contains_key(id);
         if !known {
             // initial join (or a new doc)
@@ -1594,6 +1643,10 @@ impl Bridge {
                 file_id: id.to_string(),
             }),
         }
+        if self.replacing.remove(&path) {
+            // a replace: the change event follows once the new content is in
+            return true;
+        }
         let sha = self.base.get(&path).cloned();
         let mut m = json!({"t":"file_event","op":"create","path":path});
         if let Some(h) = sha {
@@ -1772,6 +1825,34 @@ impl Bridge {
             }
             _ => {}
         }
+        // a remote removal of an unattached file is held: the service replaces
+        // a file by removing and re-adding it
+        if let TreeEvent::Remove { id } = &t {
+            let attached = self.docs.get(id).is_some_and(|d| d.attached);
+            let file = self.ents.get(id).is_some_and(|e| e.kind != Kind::Folder);
+            if file && !attached {
+                if let Some(p) = self.path_of(id) {
+                    self.pending_del
+                        .push((id.clone(), p, self.now + REPLACE_WINDOW));
+                    return;
+                }
+            }
+        }
+        if let TreeEvent::NewDoc { parent, name, .. } | TreeEvent::NewFile { parent, name, .. } =
+            &t
+        {
+            let pp = self.path_of(parent).unwrap_or_default();
+            let p = if pp.is_empty() { name.clone() } else { format!("{pp}/{name}") };
+            if let Some(i) = self.pending_del.iter().position(|(_, q, _)| *q == p) {
+                let (old, _, _) = self.pending_del.remove(i);
+                self.remove_entity_silent(&old);
+                self.replacing.insert(p);
+            }
+        }
+        // other events about a held entity settle its removal first
+        if let TreeEvent::Rename { id, .. } | TreeEvent::Move { id, .. } = &t {
+            self.flush_pending_del(Some(id.clone()));
+        }
         match t {
             TreeEvent::NewDoc { parent, id, name } => {
                 self.add_entity(Kind::Doc, &parent, &id, &name);
@@ -1788,8 +1869,45 @@ impl Bridge {
         }
     }
 
+    /// Carry out held removals: those past their deadline, or (with `only`)
+    /// one entity, or all of them (`None` with force through `all`).
+    fn flush_pending_del(&mut self, only: Option<String>) {
+        let now = self.now;
+        let (go, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_del)
+            .into_iter()
+            .partition(|(i, _, t)| match &only {
+                Some(o) => i == o,
+                None => *t <= now,
+            });
+        self.pending_del = keep;
+        for (id, path, _) in go {
+            if self.ents.contains_key(&id) {
+                self.remove_entity(&id, false);
+            }
+            self.run_deferred(&path);
+        }
+    }
+
+    /// Re-run Emacs's `file` messages that waited for a path to settle.
+    fn run_deferred(&mut self, path: &str) {
+        if self.pending_del.iter().any(|(_, p, _)| p == path) || self.replacing.contains(path) {
+            return;
+        }
+        let (go, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred_files)
+            .into_iter()
+            .partition(|m| m.get("path").and_then(|x| x.as_str()) == Some(path));
+        self.deferred_files = keep;
+        for m in go {
+            self.on_file(&m);
+        }
+    }
+
     /// After a reconnect: diff the server's tree against ours.
     fn reconcile_tree(&mut self, root: &Folder) {
+        for (_, _, t) in self.pending_del.iter_mut() {
+            *t = self.now;
+        }
+        self.flush_pending_del(None);
         let mut fresh = Bridge::new(true);
         fresh.add_tree(root, None, true);
         let gone: Vec<String> = self
@@ -1877,6 +1995,9 @@ impl Bridge {
         if self.init_wait.remove(id) {
             self.maybe_ready();
         }
+        if let Some(p) = self.path_of(id) {
+            self.run_deferred(&p);
+        }
     }
 
     // ---- file operations from Emacs ---------------------------------------
@@ -1894,6 +2015,11 @@ impl Bridge {
                 Some(&path),
                 false,
             );
+            return;
+        }
+        if self.pending_del.iter().any(|(_, p, _)| *p == path) {
+            // the service may be replacing this very file: wait for it
+            self.deferred_files.push(m.clone());
             return;
         }
         match op {
@@ -2581,8 +2707,9 @@ impl Bridge {
     }
 
     // ---- test hooks -------------------------------------------------------
-    /// `x-test-remote-file {path, text|b64, op?:"delete"}`: the service's file
-    /// changes (or goes away), as another client would do it.
+    /// `x-test-remote-file {path, text|b64, op?:"delete"|"replace"}`: the service's
+    /// file changes (or goes away), as another client would do it; `replace`
+    /// removes and re-adds it (as an upload over an existing name does).
     fn on_x_test_remote_file(&mut self, m: &Value) {
         let path = m
             .get("path")
@@ -2613,7 +2740,10 @@ impl Bridge {
             _ => return self.error("test_failed", "text or b64", Some(&path), false),
         };
         // a text edit of an existing doc is an ordinary OT edit
-        if let (Some(id), Some(text)) = (&id, m.get("text").and_then(|x| x.as_str())) {
+        let replace = m.get("op").and_then(|x| x.as_str()) == Some("replace");
+        if let (Some(id), Some(text), false) =
+            (&id, m.get("text").and_then(|x| x.as_str()), replace)
+        {
             if self.ents[id].kind == Kind::Doc {
                 if let Some(d) = self.docs.get(id) {
                     let op = ot::diff(&d.text, &s2c(text));
@@ -2671,6 +2801,9 @@ impl Bridge {
             d.ack_due = None;
             let m = json!({"t":"ack","path":d.path,"seen":d.seen});
             self.emit(m);
+        }
+        if !self.pending_del.is_empty() {
+            self.flush_pending_del(None);
         }
         // mirror writes
         self.flush_dirty();

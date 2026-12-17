@@ -331,3 +331,52 @@ async fn multipart_upload_request_shape() {
     assert!(text.contains("name=\"name\"\r\n\r\np.png\r\n"), "{text}");
     assert!(raw.windows(PNG.len()).any(|w| w == PNG), "file bytes verbatim");
 }
+
+#[test]
+fn attach_right_after_create_waits_for_the_join() {
+    let mut h = H::new();
+    std::fs::write(h.dir.join("chap.tex"), "chapter text\n").unwrap();
+    h.b.handle_emacs(json!({"t":"file","op":"create","path":"chap.tex","text":"chapter text\n"}));
+    // run the exchange but withhold every doc join, until Emacs has its create event
+    let mut held = vec![];
+    for _ in 0..50 {
+        for c in std::mem::take(&mut h.b.net_out) {
+            if matches!(c, overleaf_bridge::net::NetCmd::JoinDoc { .. }) {
+                held.push(c);
+            } else {
+                h.s.send(c);
+            }
+        }
+        while let Ok(ev) = h.rx.try_recv() {
+            h.b.handle_net(ev);
+        }
+        if h.b.emacs_out.iter().any(|m| m["op"] == "create") {
+            break;
+        }
+    }
+    for c in std::mem::take(&mut h.b.net_out) {
+        if matches!(c, overleaf_bridge::net::NetCmd::JoinDoc { .. }) {
+            held.push(c);
+        } else {
+            h.s.send(c);
+        }
+    }
+    assert!(!held.is_empty(), "the join is pending");
+    h.b.handle_emacs(json!({"t":"attach","path":"chap.tex"}));
+    assert!(h.b.emacs_out.iter().all(|m| m["t"] != "error"), "{:?}", h.b.emacs_out);
+    for c in held {
+        h.s.send(c);
+    }
+    h.settle();
+    assert!(h.events("error").is_empty(), "{:?}", h.out);
+    let docs = h.events("doc");
+    assert_eq!(docs.len(), 1, "{:?}", h.out);
+    assert_eq!(docs[0]["text"], "chapter text\n");
+}
+
+#[test]
+fn attach_of_a_missing_path_still_fails() {
+    let mut h = H::new();
+    h.emacs(json!({"t":"attach","path":"nope.tex"}));
+    assert_eq!(h.events("error")[0]["code"], "attach_failed");
+}
