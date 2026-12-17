@@ -58,6 +58,15 @@ pub enum RestReq {
         kind: String,
         id: String,
     },
+    /// POST /project/:id/upload?folder_id=<parent>, multipart `qqfile` + `name`.
+    /// Overleaf decides itself whether the result is a doc or a file, and
+    /// replaces an entity of the same name. The answer carries
+    /// `entity_id` and `entity_type`.
+    Upload {
+        parent: String,
+        name: String,
+        bytes: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug)]

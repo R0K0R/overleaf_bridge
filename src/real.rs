@@ -324,6 +324,20 @@ impl Net {
     // ---- REST ---------------------------------------------------------------
     fn rest(&mut self, tag: u64, req: RestReq) {
         let pid = self.project_id.clone();
+        if let RestReq::Upload { parent, name, bytes } = req {
+            let (http, url, ev, csrf, cookie) = (
+                self.http.clone(),
+                self.url(&upload_path(&pid, &parent)),
+                self.ev.clone(),
+                self.csrf.clone(),
+                self.cookie_header(),
+            );
+            tokio::spawn(async move {
+                let r = upload_request(&http, url, &csrf, &cookie, &name, bytes).await;
+                let _ = ev.send(NetEvent::RestDone { tag, result: r });
+            });
+            return;
+        }
         let (method, path, body): (&str, String, Option<Value>) = match &req {
             RestReq::CreateDoc { parent, name } => (
                 "POST",
@@ -346,6 +360,7 @@ impl Net {
                 Some(json!({"folder_id": folder})),
             ),
             RestReq::Delete { kind, id } => ("DELETE", format!("/project/{pid}/{kind}/{id}"), None),
+            RestReq::Upload { .. } => unreachable!(),
         };
         let (http, url, ev, csrf, cookie) = (
             self.http.clone(),
@@ -987,4 +1002,53 @@ enum AuthErr {
 enum ConnErr {
     Auth(String),
     Other(String),
+}
+
+/// Path (with query) of Overleaf web's file upload endpoint.
+pub fn upload_path(project_id: &str, folder_id: &str) -> String {
+    format!("/project/{project_id}/upload?folder_id={folder_id}")
+}
+
+/// The upload request, as Overleaf web's ProjectUploadController expects it:
+/// multipart/form-data with the file in `qqfile` (filename = the entity name)
+/// and the entity name in `name`; `X-Csrf-Token` and the session cookie as for
+/// the other REST calls. Success is `{success:true, entity_id, entity_type}`.
+pub async fn upload_request(
+    http: &reqwest::Client,
+    url: url::Url,
+    csrf: &str,
+    cookie: &str,
+    name: &str,
+    bytes: Vec<u8>,
+) -> Result<Value, String> {
+    let part = reqwest::multipart::Part::bytes(bytes)
+        .file_name(name.to_string())
+        .mime_str("application/octet-stream")
+        .map_err(|e| e.to_string())?;
+    let form = reqwest::multipart::Form::new()
+        .text("name", name.to_string())
+        .part("qqfile", part);
+    let resp = http
+        .post(url)
+        .header("X-Csrf-Token", csrf)
+        .header("Cookie", cookie)
+        .header("Accept", "application/json")
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let st = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !st.is_success() {
+        return Err(format!(
+            "HTTP {st}: {}",
+            text.chars().take(200).collect::<String>()
+        ));
+    }
+    let v: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+    if v.get("success").and_then(|x| x.as_bool()) == Some(false) {
+        let e = v.get("error").and_then(|x| x.as_str()).unwrap_or("upload refused");
+        return Err(format!("upload failed: {e}"));
+    }
+    Ok(v)
 }

@@ -14,7 +14,11 @@ use std::time::{Duration, Instant};
 const ACK_DELAY: Duration = Duration::from_millis(300);
 const RESEND_AFTER: Duration = Duration::from_secs(5);
 const GAP_REJOIN_AFTER: Duration = Duration::from_secs(10);
-const CAPS: &[&str] = &["cursors", "files", "binary"];
+const CAPS: &[&str] = &["cursors", "files", "binary", "upload"];
+/// Overleaf's default project file size limit.
+const MAX_UPLOAD: usize = 50 * 1024 * 1024;
+/// Text larger than this is uploaded instead of created as a doc and typed in.
+const MAX_DOC_TEXT: usize = 1536 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -65,6 +69,8 @@ struct Doc {
     ack_due: Option<Instant>,
     dirty: bool,
     pending_text: Option<String>,
+    /// `file change`/`create` events owed to Emacs once our edits are acknowledged.
+    waiters: Vec<&'static str>,
 }
 
 enum Job {
@@ -90,6 +96,76 @@ enum Job {
         kind: Kind,
         path: String,
     },
+    Upload {
+        path: String,
+        bytes: Vec<u8>,
+        old: Option<String>,
+        ev: &'static str,
+    },
+}
+
+/// What Emacs sent for `file create`/`change`.
+enum Content {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+impl Content {
+    fn len(&self) -> usize {
+        match self {
+            Content::Text(t) => t.len(),
+            Content::Bytes(b) => b.len(),
+        }
+    }
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Content::Text(t) => t.into_bytes(),
+            Content::Bytes(b) => b,
+        }
+    }
+    /// The content as text, if it is.
+    fn text(&self) -> Option<String> {
+        match self {
+            Content::Text(t) => Some(t.clone()),
+            Content::Bytes(b) => std::str::from_utf8(b)
+                .ok()
+                .filter(|s| !s.contains('\0'))
+                .map(String::from),
+        }
+    }
+}
+
+fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut acc, mut bits, mut pad) = (0u32, 0, 0);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                pad += 1;
+                continue;
+            }
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err("bad base64".into()),
+        };
+        if pad > 0 {
+            return Err("bad base64 padding".into());
+        }
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    if bits >= 6 {
+        return Err("truncated base64".into());
+    }
+    Ok(out)
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -127,6 +203,12 @@ pub struct Bridge {
     jobs: HashMap<u64, Job>,
     next_tag: u64,
     pending_texts: HashMap<String, String>,
+    /// Uploads in flight: tag -> (parent, name, replaced entity).
+    uploading: HashMap<u64, (String, String, Option<String>)>,
+    /// Docs added by our own upload: their join must not touch the mirror.
+    quiet_join: HashSet<String>,
+    /// Paths whose text we are typing into a doc we just created.
+    own_creates: HashSet<String>,
     binary_fail: Vec<String>,
     sanitize_astral: bool,
     /// The open credentials are a session cookie: need_auth asks for one.
@@ -207,6 +289,9 @@ impl Bridge {
             jobs: HashMap::new(),
             next_tag: 1,
             pending_texts: HashMap::new(),
+            uploading: HashMap::new(),
+            quiet_join: HashSet::new(),
+            own_creates: HashSet::new(),
             binary_fail: vec![],
             sanitize_astral: !test,
             cookie_auth: false,
@@ -735,6 +820,7 @@ impl Bridge {
                 if d.inflight.is_some() && u.v >= d.inflight_v {
                     self.ack_inflight(id);
                     self.flush_doc(id);
+                    self.settle_waiters(id);
                 }
                 return;
             }
@@ -750,6 +836,7 @@ impl Bridge {
             if d.inflight.is_some() && (u.op.is_none() || own) {
                 self.ack_inflight(id);
                 self.after_applied(id);
+                self.settle_waiters(id);
                 return;
             }
             if u.op.is_none() {
@@ -841,6 +928,7 @@ impl Bridge {
         d.inflight = None;
         d.buffer = None;
         d.rejoining = true;
+        self.fail_waiters(id, "update was not applied");
         self.cmd(NetCmd::JoinDoc {
             doc_id: id.to_string(),
             from_version: None,
@@ -876,6 +964,7 @@ impl Bridge {
                     d.hard_resync = true;
                     d.inflight = None;
                     d.buffer = None;
+                    self.fail_waiters(&doc_id, "update rejected");
                     // the server disconnects us after an update error
                     self.retry_at = Some(self.now + Duration::from_millis(1500));
                 }
@@ -1088,11 +1177,25 @@ impl Bridge {
                         ack_due: None,
                         dirty: false,
                         pending_text: self.pending_texts.remove(id),
+                        waiters: vec![],
                     };
+                    let quiet = self.quiet_join.remove(id);
+                    let has_text = d.pending_text.is_some();
+                    let empty_over_file = self.phase == Phase::Ready
+                        && d.text.is_empty()
+                        && self.full(&path).is_some_and(|f| f.metadata().is_ok_and(|m| m.len() > 0));
                     self.docs.insert(id.to_string(), d);
-                    self.write_mirror_doc(id);
+                    if quiet || has_text || empty_over_file {
+                        // Emacs already has this content: leave the mirror alone
+                        self.docs.get_mut(id).unwrap().dirty = false;
+                    } else {
+                        self.write_mirror_doc(id);
+                    }
                     if let Some(t) = self.docs.get_mut(id).unwrap().pending_text.take() {
                         self.local_insert(id, &t);
+                    }
+                    if quiet {
+                        return;
                     }
                 }
                 Err(e) => {
@@ -1101,7 +1204,7 @@ impl Bridge {
             }
             if self.init_wait.remove(id) {
                 self.maybe_ready();
-            } else if self.phase == Phase::Ready {
+            } else if self.phase == Phase::Ready && !self.own_creates.remove(&path) {
                 self.emit(json!({"t":"file_event","op":"change","path":path}));
             }
             return;
@@ -1169,6 +1272,8 @@ impl Bridge {
         d.hard_resync = false;
         d.rejoining = false;
         d.joined = true;
+        self.fail_waiters(id, "document was reloaded from the server");
+        let d = self.docs.get_mut(id).unwrap();
         let (path, att) = (d.path.clone(), d.attached);
         if att {
             self.error(
@@ -1229,9 +1334,16 @@ impl Bridge {
             Some(b) => ot::compose(&b, &op).unwrap_or(b),
             None => op,
         });
-        d.dirty = true;
+        d.dirty = false;
+        let (path, text) = (d.path.clone(), c2s(&d.text));
         self.flush_doc(id);
-        self.write_mirror_doc(id);
+        // Emacs sent this text, so it normally wrote the file already; only
+        // fill in a missing or empty mirror file.
+        if let Some(f) = self.full(&path) {
+            if f.metadata().map(|m| m.len() == 0).unwrap_or(true) {
+                let _ = write_atomic(&f, text.as_bytes());
+            }
+        }
     }
 
     fn on_peer(&mut self, p: Peer) {
@@ -1311,6 +1423,29 @@ impl Bridge {
         true
     }
 
+    /// An entity of our own upload: Emacs already has its content, so the
+    /// mirror is left alone and no event is sent.
+    fn add_entity_quiet(&mut self, kind: Kind, parent: &str, id: &str, name: &str) {
+        if self.ents.contains_key(id) || !self.ents.contains_key(parent) {
+            return;
+        }
+        self.ents.insert(
+            id.to_string(),
+            Ent {
+                kind,
+                name: name.to_string(),
+                parent: Some(parent.to_string()),
+            },
+        );
+        if kind == Kind::Doc {
+            self.quiet_join.insert(id.to_string());
+            self.cmd(NetCmd::JoinDoc {
+                doc_id: id.to_string(),
+                from_version: None,
+            });
+        }
+    }
+
     fn remove_entity(&mut self, id: &str) {
         let Some(path) = self.path_of(id) else { return };
         let kind = self.ents[id].kind;
@@ -1386,6 +1521,34 @@ impl Bridge {
     fn on_tree(&mut self, t: TreeEvent) {
         if self.phase != Phase::Ready {
             return;
+        }
+        // events caused by our own upload (an upload replacing a file removes
+        // the old entity and adds a new one)
+        match &t {
+            TreeEvent::NewDoc { parent, id, name } | TreeEvent::NewFile { parent, id, name }
+                if self
+                    .uploading
+                    .values()
+                    .any(|(p, n, _)| p == parent && n == name) =>
+            {
+                let kind = if matches!(t, TreeEvent::NewDoc { .. }) {
+                    Kind::Doc
+                } else {
+                    Kind::File
+                };
+                self.add_entity_quiet(kind, parent, id, name);
+                return;
+            }
+            TreeEvent::Remove { id }
+                if self
+                    .uploading
+                    .values()
+                    .any(|(_, _, o)| o.as_deref() == Some(id.as_str())) =>
+            {
+                self.remove_entity_silent(id);
+                return;
+            }
+            _ => {}
         }
         match t {
             TreeEvent::NewDoc { parent, id, name } => {
@@ -1496,17 +1659,35 @@ impl Bridge {
             return;
         }
         match op {
-            "create" => {
-                if self.ent_by_path(&path).is_some() {
-                    self.error("file_failed", "already exists", Some(&path), false);
-                    return;
-                }
-                let text = m
-                    .get("text")
-                    .and_then(|x| x.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                self.start_create(&path, text);
+            "create" | "change" => {
+                let content = match (m.get("text"), m.get("b64")) {
+                    (Some(t), None) if t.is_string() => {
+                        Content::Text(t.as_str().unwrap().to_string())
+                    }
+                    (None, Some(b)) if b.is_string() => {
+                        if b.as_str().unwrap().len() > MAX_UPLOAD / 3 * 4 + 8 {
+                            self.error("file_failed", "file too large (> 50 MiB)", Some(&path), false);
+                            return;
+                        }
+                        match b64_decode(b.as_str().unwrap()) {
+                            Ok(v) => Content::Bytes(v),
+                            Err(e) => {
+                                self.error("file_failed", &e, Some(&path), false);
+                                return;
+                            }
+                        }
+                    }
+                    _ => {
+                        self.error(
+                            "file_failed",
+                            "exactly one of text and b64 is required",
+                            Some(&path),
+                            false,
+                        );
+                        return;
+                    }
+                };
+                self.file_put(&path, content);
             }
             "rename" => {
                 let Some(to) = m
@@ -1547,7 +1728,115 @@ impl Bridge {
         }
     }
 
+    /// `file create`/`change` from Emacs: the new content of `path`.
+    fn file_put(&mut self, path: &str, content: Content) {
+        if content.len() > MAX_UPLOAD {
+            self.error("file_failed", "file too large (> 50 MiB)", Some(path), false);
+            return;
+        }
+        match self.ent_by_path(path) {
+            Some(id) => match self.ents[&id].kind {
+                Kind::Folder => {
+                    self.error("file_failed", "a folder is in the way", Some(path), false)
+                }
+                Kind::Doc => match content.text() {
+                    Some(t) => self.change_doc(&id, path, &t),
+                    None => self.start_upload(path, content.into_bytes(), Some(id), "change"),
+                },
+                Kind::File => self.start_upload(path, content.into_bytes(), Some(id), "change"),
+            },
+            None => match content {
+                Content::Text(t) if t.len() <= MAX_DOC_TEXT => {
+                    self.start_create(path, Some(t).filter(|s| !s.is_empty()))
+                }
+                c => self.start_upload(path, c.into_bytes(), None, "create"),
+            },
+        }
+    }
+
+    /// Send the difference between the doc's current text and `text` to
+    /// Overleaf as ordinary OT; the file_event follows once it is acknowledged.
+    fn change_doc(&mut self, id: &str, path: &str, text: &str) {
+        let now = self.now;
+        let Some(d) = self.docs.get_mut(id) else {
+            self.error("file_failed", "document not loaded yet", Some(path), false);
+            return;
+        };
+        if d.attached {
+            self.error(
+                "file_failed",
+                "file is attached; edit it through the buffer",
+                Some(path),
+                false,
+            );
+            return;
+        }
+        let new = s2c(text);
+        let op = ot::diff(&d.text, &new);
+        if ot::is_noop(&op) {
+            self.emit(json!({"t":"file_event","op":"change","path":path}));
+            return;
+        }
+        d.text = new;
+        d.buffer = Some(match d.buffer.take() {
+            Some(b) => ot::compose(&b, &op).unwrap_or(b),
+            None => op,
+        });
+        d.waiters.push("change");
+        let _ = now;
+        self.flush_doc(id);
+    }
+
+    /// Emit the owed file_events of a doc whose edits are all acknowledged.
+    fn settle_waiters(&mut self, id: &str) {
+        let Some(d) = self.docs.get_mut(id) else {
+            return;
+        };
+        if d.inflight.is_some() || d.buffer.is_some() || d.waiters.is_empty() {
+            return;
+        }
+        let path = d.path.clone();
+        let ws = std::mem::take(&mut d.waiters);
+        for op in ws {
+            self.emit(json!({"t":"file_event","op":op,"path":path}));
+        }
+    }
+    fn fail_waiters(&mut self, id: &str, why: &str) {
+        let Some(d) = self.docs.get_mut(id) else {
+            return;
+        };
+        let path = d.path.clone();
+        let n = std::mem::take(&mut d.waiters).len();
+        for _ in 0..n {
+            self.error("file_failed", why, Some(&path), false);
+        }
+    }
+
+    fn start_upload(&mut self, path: &str, bytes: Vec<u8>, old: Option<String>, ev: &'static str) {
+        self.start_at(
+            path,
+            Job::Upload {
+                path: path.to_string(),
+                bytes,
+                old,
+                ev,
+            },
+        );
+    }
+
     fn start_create(&mut self, path: &str, text: Option<String>) {
+        if text.is_some() {
+            self.own_creates.insert(path.to_string());
+        }
+        let job = Job::CreateDoc {
+            path: path.to_string(),
+            text,
+        };
+        self.start_at(path, job);
+    }
+
+    /// Create missing folders, then run `job` in the file's folder.
+    fn start_at(&mut self, path: &str, job: Job) {
         let parts: Vec<&str> = path.split('/').collect();
         let dirs = &parts[..parts.len() - 1];
         // deepest existing folder
@@ -1573,10 +1862,6 @@ impl Bridge {
                 None => break,
             }
         }
-        let job = Job::CreateDoc {
-            path: path.to_string(),
-            text,
-        };
         if i < dirs.len() {
             let rest: Vec<String> = dirs[i..].iter().map(|s| s.to_string()).collect();
             self.run_job(Job::Mkdir {
@@ -1640,7 +1925,20 @@ impl Bridge {
     /// create step happens in.
     fn run_job_in(&mut self, job: Job, parent: &str) {
         let tag = self.new_tag();
-        let req = match &job {
+        let mut job = job;
+        let req = match &mut job {
+            Job::Upload {
+                path, bytes, old, ..
+            } => {
+                let name = path.rsplit('/').next().unwrap().to_string();
+                self.uploading
+                    .insert(tag, (parent.to_string(), name.clone(), old.clone()));
+                RestReq::Upload {
+                    parent: parent.to_string(),
+                    name,
+                    bytes: std::mem::take(bytes),
+                }
+            }
             Job::CreateDoc { path, .. } => RestReq::CreateDoc {
                 parent: parent.to_string(),
                 name: path.rsplit('/').next().unwrap().to_string(),
@@ -1696,11 +1994,23 @@ impl Bridge {
         let Some(job) = self.jobs.remove(&tag) else {
             return;
         };
+        let up = self.uploading.remove(&tag);
         let v = match result {
             Ok(v) => v,
             Err(e) => {
                 let p = match job {
-                    Job::CreateDoc { path, .. } | Job::Delete { path, .. } => path,
+                    Job::CreateDoc {
+                        path,
+                        text: Some(t),
+                    } => {
+                        // could not create the doc: let Overleaf's upload decide
+                        log(&format!("doc create failed ({e}); uploading {path}"));
+                        self.start_upload(&path, t.into_bytes(), None, "create");
+                        return;
+                    }
+                    Job::CreateDoc { path, .. }
+                    | Job::Delete { path, .. }
+                    | Job::Upload { path, .. } => path,
                     Job::Rename { from, .. } => from,
                     Job::Mkdir { path_so_far, .. } => path_so_far,
                 };
@@ -1710,6 +2020,7 @@ impl Bridge {
         };
         let rid = v
             .get("_id")
+            .or_else(|| v.get("entity_id"))
             .or_else(|| v.get("id"))
             .and_then(|x| x.as_str())
             .unwrap_or("")
@@ -1733,15 +2044,49 @@ impl Bridge {
                 let name = path.rsplit('/').next().unwrap().to_string();
                 if let Some(t) = text {
                     if self.docs.contains_key(&rid) {
+                        self.own_creates.remove(&path);
                         self.local_insert(&rid, &t);
                     } else {
                         self.pending_texts.insert(rid.clone(), t.clone());
                     }
                     if let Some(f) = self.full(&path) {
-                        let _ = write_atomic(&f, t.as_bytes());
+                        if f.metadata().map(|m| m.len() == 0).unwrap_or(true) {
+                            let _ = write_atomic(&f, t.as_bytes());
+                        }
                     }
                 }
                 self.add_entity(Kind::Doc, &parent.unwrap(), &rid, &name);
+            }
+            Job::Upload { path, old, ev, .. } => {
+                let parent = if parent_of(&path).is_empty() {
+                    Some(self.root_id.clone())
+                } else {
+                    self.ent_by_path(parent_of(&path))
+                };
+                let kind = match v.get("entity_type").and_then(|x| x.as_str()) {
+                    Some("doc") => Kind::Doc,
+                    _ => Kind::File,
+                };
+                let name = path.rsplit('/').next().unwrap().to_string();
+                let _ = up;
+                if rid.is_empty() || parent.is_none() {
+                    self.error(
+                        "file_failed",
+                        "server returned no id (or parent vanished)",
+                        Some(&path),
+                        false,
+                    );
+                    return;
+                }
+                if let Some(o) = old {
+                    if o != rid && self.ents.contains_key(&o) {
+                        self.remove_entity_silent(&o);
+                    }
+                }
+                if !self.ents.contains_key(&rid) {
+                    self.add_entity_quiet(kind, &parent.unwrap(), &rid, &name);
+                }
+                self.emit(json!({"t":"file_event","op":ev,"path":path}));
             }
             Job::Mkdir {
                 mut rest,

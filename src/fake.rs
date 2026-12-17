@@ -44,6 +44,8 @@ pub struct FakeServer {
     pub hold_acks: bool,
     pub held: Vec<(String, i64, Value, Vec<String>)>,
     connections: u32,
+    /// Every upload received: (parent folder, name, size).
+    pub uploads: Vec<(String, String, usize)>,
 }
 
 pub const SELF_ID: &str = "fake-self";
@@ -63,6 +65,7 @@ impl FakeServer {
             hold_acks: false,
             held: vec![],
             connections: 0,
+            uploads: vec![],
         };
         s.ents.insert(
             "root".into(),
@@ -167,6 +170,15 @@ impl FakeServer {
     }
     pub fn doc_version(&self, id: &str) -> i64 {
         self.docs[id].version()
+    }
+    pub fn file_bytes(&self, id: &str) -> Option<Vec<u8>> {
+        self.files.get(id).cloned()
+    }
+    pub fn file_id_by_name(&self, name: &str) -> Option<String> {
+        self.ents
+            .iter()
+            .find(|(_, e)| e.kind == 1 && e.name == name)
+            .map(|(i, _)| i.clone())
     }
     pub fn doc_id_by_name(&self, name: &str) -> Option<String> {
         self.ents
@@ -471,6 +483,76 @@ impl FakeServer {
                     name: name.clone(),
                 }));
                 Ok(json!({"_id":id,"name":name}))
+            }
+            RestReq::Upload {
+                parent,
+                name,
+                bytes,
+            } => {
+                self.uploads.push((parent.clone(), name.clone(), bytes.len()));
+                // like FileSystemImportManager: text extensions that hold text become docs
+                let ext = name.rsplit('.').next().unwrap_or("");
+                let text = String::from_utf8(bytes.clone())
+                    .ok()
+                    .filter(|t| !t.contains('\0'))
+                    .filter(|_| {
+                        matches!(ext, "tex" | "bib" | "txt" | "sty" | "cls" | "md" | "typ" | "csv")
+                    });
+                let old = self
+                    .ents
+                    .iter()
+                    .find(|(_, e)| e.parent.as_deref() == Some(&parent) && e.name == name)
+                    .map(|(i, e)| (i.clone(), e.kind));
+                if let (Some((oid, 0)), Some(t)) = (&old, &text) {
+                    // replace a doc's text in place, as an edit by someone else
+                    let cur: Vec<char> = self.docs[oid].text().clone();
+                    let op = ot::diff(&cur, &t.chars().collect::<Vec<_>>());
+                    let v = self.docs[oid].version();
+                    let at = self.commit(oid, v, op, "fake-upload")?;
+                    self.broadcast(oid, at, "fake-upload", false);
+                    return Ok(json!({"success":true,"entity_id":oid,"entity_type":"doc"}));
+                }
+                if let Some((oid, _)) = old {
+                    let mut stack = vec![oid.clone()];
+                    while let Some(i) = stack.pop() {
+                        stack.extend(
+                            self.ents
+                                .iter()
+                                .filter(|(_, e)| e.parent.as_deref() == Some(&i))
+                                .map(|(k, _)| k.clone()),
+                        );
+                        self.ents.remove(&i);
+                        self.docs.remove(&i);
+                        self.files.remove(&i);
+                    }
+                    self.ev(NetEvent::Tree(TreeEvent::Remove { id: oid }));
+                }
+                if let Some(t) = text {
+                    let id = self.add_doc(&parent, &name, &t);
+                    self.ev(NetEvent::Tree(TreeEvent::NewDoc {
+                        parent,
+                        id: id.clone(),
+                        name,
+                    }));
+                    Ok(json!({"success":true,"entity_id":id,"entity_type":"doc"}))
+                } else {
+                    let id = self.id();
+                    self.ents.insert(
+                        id.clone(),
+                        FEnt {
+                            kind: 1,
+                            name: name.clone(),
+                            parent: Some(parent.clone()),
+                        },
+                    );
+                    self.files.insert(id.clone(), bytes);
+                    self.ev(NetEvent::Tree(TreeEvent::NewFile {
+                        parent,
+                        id: id.clone(),
+                        name,
+                    }));
+                    Ok(json!({"success":true,"entity_id":id,"entity_type":"file"}))
+                }
             }
             RestReq::Rename { id, name, .. } => {
                 let e = self.ents.get_mut(&id).ok_or("no such entity")?;

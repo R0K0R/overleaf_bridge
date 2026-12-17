@@ -513,3 +513,91 @@ mod tests {
         assert_eq!(from_history(&h, &t).unwrap(), op);
     }
 }
+
+/// An operation turning `a` into `b`: a line-level LCS diff (for inputs up to
+/// a few million line pairs; larger ones become one hunk), each hunk trimmed
+/// to its differing characters. Concurrent remote edits between the hunks are
+/// therefore preserved when the result is transformed against them.
+pub fn diff(a: &[char], b: &[char]) -> Op {
+    fn lines(t: &[char]) -> Vec<(usize, usize)> {
+        let (mut v, mut s) = (vec![], 0);
+        for (i, c) in t.iter().enumerate() {
+            if *c == '\n' {
+                v.push((s, i + 1));
+                s = i + 1;
+            }
+        }
+        if s < t.len() {
+            v.push((s, t.len()));
+        }
+        v
+    }
+    let (la, lb) = (lines(a), lines(b));
+    let eq = |i: usize, j: usize| a[la[i].0..la[i].1] == b[lb[j].0..lb[j].1];
+    let mut p = 0;
+    while p < la.len() && p < lb.len() && eq(p, p) {
+        p += 1;
+    }
+    let mut s = 0;
+    while s < la.len() - p && s < lb.len() - p && eq(la.len() - 1 - s, lb.len() - 1 - s) {
+        s += 1;
+    }
+    let (n, m) = (la.len() - p - s, lb.len() - p - s);
+    // hunks in line indices: (a0, a1, b0, b1)
+    let mut hunks: Vec<(usize, usize, usize, usize)> = vec![];
+    if n > 0 && m > 0 && n * m <= 4_000_000 {
+        let w = m + 1;
+        let mut dp = vec![0u32; (n + 1) * w];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * w + j] = if eq(p + i, p + j) {
+                    dp[(i + 1) * w + j + 1] + 1
+                } else {
+                    dp[(i + 1) * w + j].max(dp[i * w + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j, mut hi, mut hj) = (0, 0, 0, 0);
+        while i < n && j < m {
+            if eq(p + i, p + j) {
+                if i > hi || j > hj {
+                    hunks.push((p + hi, p + i, p + hj, p + j));
+                }
+                i += 1;
+                j += 1;
+                hi = i;
+                hj = j;
+            } else if dp[(i + 1) * w + j] >= dp[i * w + j + 1] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        if hi < n || hj < m {
+            hunks.push((p + hi, p + n, p + hj, p + m));
+        }
+    } else if n > 0 || m > 0 {
+        hunks.push((p, p + n, p, p + m));
+    }
+    let off = |l: &[(usize, usize)], k: usize, len: usize| if k < l.len() { l[k].0 } else { len };
+    let mut bld = B::default();
+    let mut pos = 0;
+    for (a0, a1, b0, b1) in hunks {
+        let (mut as_, mut ae) = (off(&la, a0, a.len()), off(&la, a1, a.len()));
+        let (mut bs, mut be) = (off(&lb, b0, b.len()), off(&lb, b1, b.len()));
+        while as_ < ae && bs < be && a[as_] == b[bs] {
+            as_ += 1;
+            bs += 1;
+        }
+        while as_ < ae && bs < be && a[ae - 1] == b[be - 1] {
+            ae -= 1;
+            be -= 1;
+        }
+        bld.retain(as_ - pos);
+        bld.delete(ae - as_);
+        bld.insert(&b[bs..be].iter().collect::<String>());
+        pos = ae;
+    }
+    bld.retain(a.len() - pos);
+    bld.ops
+}

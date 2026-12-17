@@ -15,6 +15,31 @@ server. GPL-3.0-or-later; see NOTICE for the MIT-licensed prior art.
 rejected credentials give `need_auth`. Overleaf.com (cookie login) is
 implemented but untested.
 
+## Files: the `upload` capability
+
+Capabilities: `cursors`, `files`, `binary`, `upload`. Emacs may send, for any
+path, `{"t":"file","op":"create"|"change","path":P,"text":S}` or `...,"b64":B`
+(standard base64; exactly one of the two). The bridge answers
+`{"t":"file_event","op":"create"|"change","path":P}` or
+`{"t":"error","code":"file_failed","message":...,"path":P}`.
+
+- `create` with text makes a doc (REST, then the text is typed in as OT; text
+  over 1.5 MiB, or a failed doc create, goes through upload). `create` with
+  `b64` uploads: `POST /project/:id/upload?folder_id=<folder>`, multipart
+  `qqfile` (filename = basename) and `name`, with `X-Csrf-Token` and the
+  session cookie. Overleaf decides doc or file itself; both answers
+  (`entity_type`) are handled. Missing folders are created first.
+- `change` is for a file that is not attached. A doc gets a line-level diff
+  against the bridge's copy, sent as one ordinary OT update; the `file_event`
+  follows when Overleaf acknowledges it (immediately if nothing differs). A
+  binary file is re-uploaded under the same name, which replaces it.
+- `create` on an existing path is a `change`; `change` on a missing path is a
+  `create`; `op` in the answer says which happened.
+- The bridge never rewrites the mirror file Emacs sent (a missing or empty one
+  is filled in). Remote changes of unattached files still reach the mirror.
+- Files over 50 MiB, a file attached in Emacs, or both/neither of
+  `text`/`b64` give `file_failed`.
+
 ## Layout
 
 - `src/core.rs`: the synchronous state machine (emacs-collab sync, per-doc
