@@ -354,3 +354,16 @@ fn symlinked_mirror_path_is_never_written_through() {
     assert!(ev.iter().any(|e| e["held"] == true), "{:?}", h.out);
     let _ = std::fs::remove_file(&target);
 }
+
+#[test]
+fn restore_rewrites_a_locally_deleted_file() {
+    let mut h = H::new();
+    std::fs::remove_file(h.dir.join("a.tex")).unwrap();
+    std::fs::remove_file(h.dir.join("old.png")).unwrap();
+    h.emacs(json!({"t":"file","op":"restore","path":"a.tex"}));
+    h.emacs(json!({"t":"file","op":"restore","path":"old.png"}));
+    assert_eq!(h.read("a.tex"), A.as_bytes());
+    assert_eq!(h.read("old.png"), PNG);
+    assert_eq!(h.fe("create", "a.tex")[0]["sha1"], sha(A.as_bytes()));
+    assert_eq!(h.fe("create", "old.png")[0]["sha1"], sha(PNG));
+}

@@ -301,11 +301,20 @@ impl FakeServer {
     /// Another client uploads a binary file, replacing the file called `name`
     /// in the root folder (if any).
     pub fn other_replace_file(&mut self, name: &str, bytes: &[u8]) {
-        if let Some(old) = self.file_id_by_name(name) {
+        let root = self.root.clone();
+        self.other_replace_file_in(&root, name, bytes)
+    }
+    pub fn other_replace_file_in(&mut self, root: &str, name: &str, bytes: &[u8]) {
+        let root = root.to_string();
+        let old = self
+            .ents
+            .iter()
+            .find(|(_, e)| e.parent.as_deref() == Some(root.as_str()) && e.name == name)
+            .map(|(i, _)| i.clone());
+        if let Some(old) = old {
             self.other_delete(&old);
         }
         let id = self.id();
-        let root = self.root.clone();
         self.ents.insert(
             id.clone(),
             FEnt {
@@ -475,6 +484,12 @@ impl Backend for FakeServer {
                     self.ev(NetEvent::Log(format!("test remote failed: {e}")));
                 }
             }
+            NetCmd::TestRemoteFile {
+                parent,
+                name,
+                bytes,
+            } => self.other_replace_file_in(&parent, &name, &bytes),
+            NetCmd::TestRemoteDelete { id } => self.other_delete(&id),
             NetCmd::Cursor { .. } | NetCmd::Close => {}
             NetCmd::FetchFile { file_id } => {
                 let r = self

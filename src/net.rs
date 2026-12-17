@@ -105,6 +105,17 @@ pub enum NetCmd {
         doc_id: String,
         op: crate::ot::Op,
     },
+    /// Test hook: another client uploads a binary file `name` into `parent`
+    /// (replacing one of that name).
+    TestRemoteFile {
+        parent: String,
+        name: String,
+        bytes: Vec<u8>,
+    },
+    /// Test hook: another client deletes an entity.
+    TestRemoteDelete {
+        id: String,
+    },
     /// Test hook: drop the connection as if the network failed.
     DropConnection,
     Close,

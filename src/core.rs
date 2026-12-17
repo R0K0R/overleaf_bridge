@@ -645,6 +645,7 @@ impl Bridge {
                 self.exit = Some(0);
             }
             "x-test-remote" => self.on_x_test_remote(&m),
+            "x-test-remote-file" => self.on_x_test_remote_file(&m),
             "x-test-text" => {
                 let path = m
                     .get("path")
@@ -1940,6 +1941,29 @@ impl Bridge {
                     step: 0,
                 });
             }
+            "restore" => {
+                let Some(id) = self.ent_by_path(&path) else {
+                    self.error("file_failed", "no such file", Some(&path), false);
+                    return;
+                };
+                match self.ents[&id].kind {
+                    Kind::Doc => {
+                        let Some(t) = self.docs.get(&id).map(|d| c2s(&d.text)) else {
+                            self.error("file_failed", "document not loaded yet", Some(&path), false);
+                            return;
+                        };
+                        let rw = self.remote_write(&path, t.as_bytes(), true, true);
+                        self.event_with("create", &path, rw);
+                    }
+                    Kind::File => {
+                        self.restore.insert(path.clone());
+                        self.cmd(NetCmd::FetchFile { file_id: id });
+                    }
+                    Kind::Folder => {
+                        self.error("file_failed", "a folder cannot be restored", Some(&path), false)
+                    }
+                }
+            }
             "delete" => {
                 let Some(id) = self.ent_by_path(&path) else {
                     self.error("file_failed", "no such file", Some(&path), false);
@@ -2543,6 +2567,65 @@ impl Bridge {
     }
 
     // ---- test hooks -------------------------------------------------------
+    /// `x-test-remote-file {path, text|b64, op?:"delete"}`: the service's file
+    /// changes (or goes away), as another client would do it.
+    fn on_x_test_remote_file(&mut self, m: &Value) {
+        let path = m
+            .get("path")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !valid_path(&path) {
+            self.error("test_failed", "bad path", Some(&path), false);
+            return;
+        }
+        let id = self.ent_by_path(&path);
+        if m.get("op").and_then(|x| x.as_str()) == Some("delete") {
+            match id {
+                Some(id) => self.cmd(NetCmd::TestRemoteDelete { id }),
+                None => self.error("test_failed", "no such file", Some(&path), false),
+            }
+            return;
+        }
+        let bytes = match (
+            m.get("text").and_then(|x| x.as_str()),
+            m.get("b64").and_then(|x| x.as_str()),
+        ) {
+            (Some(t), None) => t.as_bytes().to_vec(),
+            (None, Some(b)) => match b64_decode(b) {
+                Ok(v) => v,
+                Err(e) => return self.error("test_failed", &e, Some(&path), false),
+            },
+            _ => return self.error("test_failed", "text or b64", Some(&path), false),
+        };
+        // a text edit of an existing doc is an ordinary OT edit
+        if let (Some(id), Some(text)) = (&id, m.get("text").and_then(|x| x.as_str())) {
+            if self.ents[id].kind == Kind::Doc {
+                if let Some(d) = self.docs.get(id) {
+                    let op = ot::diff(&d.text, &s2c(text));
+                    self.cmd(NetCmd::TestRemote {
+                        doc_id: id.clone(),
+                        op,
+                    });
+                    return;
+                }
+            }
+        }
+        let parent = if parent_of(&path).is_empty() {
+            Some(self.root_id.clone())
+        } else {
+            self.ent_by_path(parent_of(&path))
+        };
+        match parent {
+            Some(parent) => self.cmd(NetCmd::TestRemoteFile {
+                parent,
+                name: path.rsplit('/').next().unwrap().to_string(),
+                bytes,
+            }),
+            None => self.error("test_failed", "no such folder", Some(&path), false),
+        }
+    }
+
     fn on_x_test_remote(&mut self, m: &Value) {
         let path = m
             .get("path")

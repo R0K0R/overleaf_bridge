@@ -8,6 +8,7 @@ server. GPL-3.0-or-later; see NOTICE for the MIT-licensed prior art.
     overleaf_bridge            # real Overleaf
     overleaf_bridge --test     # in-process fake Overleaf, for the conformance suite
     overleaf_bridge --hooks    # real Overleaf, plus x-test-text/-pending/-drop (integration tests)
+                                   # (--test also: x-test-remote-file {path, text|b64, op?:"delete"}, a file change by the service)
 
 `open.params`: `{server, project_id | project_name, mirror_dir?}`.
 `open.credentials`: `{method:"password", email, password}` or
@@ -70,6 +71,9 @@ ring of the last 8 texts per path.
   remote delete of a locally changed file is not applied: `file_event
   {op:"delete", path, held:true}` (Emacs re-creates it). A symlink in the
   mirror is never written through (`held:true`).
+- `file {op:"restore", path}`: write the service's current content of an existing
+  path into the mirror (Emacs deleted it locally) and answer `file_event
+  {op:"create", path, sha1}`.
 - Every `create`/`change` `file_event` carries `sha1`, except `held` ones.
   Attached docs are buffers: none of this applies to them.
 

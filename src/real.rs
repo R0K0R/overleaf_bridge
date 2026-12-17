@@ -304,7 +304,9 @@ impl Net {
             }
             NetCmd::Rest { tag, req } => self.rest(tag, req),
             NetCmd::DropConnection => self.lost("dropped on request", true),
-            NetCmd::TestRemote { .. } => {}
+            NetCmd::TestRemote { .. }
+            | NetCmd::TestRemoteFile { .. }
+            | NetCmd::TestRemoteDelete { .. } => {}
             NetCmd::Close => {
                 self.close_ws().await;
                 return false;
